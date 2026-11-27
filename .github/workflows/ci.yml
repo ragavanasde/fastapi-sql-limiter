@@ -1,0 +1,94 @@
+name: CI
+
+on:
+  push:
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    strategy:
+      fail-fast: false
+      matrix:
+        python-version: ["3.11", "3.12", "3.13", "3.14", "3.15"]
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-python@v7
+        with:
+          python-version: ${{ matrix.python-version }}
+          cache: pip
+      - run: python -m pip install --upgrade pip
+      - run: python -m pip install -e ".[dev]"
+      - run: python -m coverage run -m pytest -m "not integration"
+      - run: python -m coverage report
+
+  package:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-python@v7
+        with:
+          python-version: "3.12"
+          cache: pip
+      - run: python -m pip install --upgrade pip
+      - run: python -m pip install -e ".[dev]"
+      - run: ruff check .
+      - run: python -m mypy --strict fastapi_sql_limiter
+      - run: python -m pip_audit
+      - run: python -m build
+      - run: python -m twine check dist/*
+      - name: Verify a clean wheel installation
+        shell: bash
+        run: |
+          python -m venv "$RUNNER_TEMP/release-venv"
+          "$RUNNER_TEMP/release-venv/bin/python" -m pip install --upgrade pip
+          "$RUNNER_TEMP/release-venv/bin/python" -m pip install dist/*.whl
+          "$RUNNER_TEMP/release-venv/bin/python" -m pip check
+          cd "$RUNNER_TEMP"
+          "$RUNNER_TEMP/release-venv/bin/python" -c "import fastapi_sql_limiter; assert fastapi_sql_limiter.__version__ == '0.3.0'"
+          "$RUNNER_TEMP/release-venv/bin/python" "$GITHUB_WORKSPACE/test/installed_smoke.py"
+
+  postgres-integration:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    strategy:
+      fail-fast: false
+      matrix:
+        postgres-version: ["15", "19"]
+    services:
+      postgres:
+        image: postgres:${{ matrix.postgres-version }}
+        env:
+          POSTGRES_PASSWORD: postgres
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -U postgres"
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 10
+    env:
+      TEST_DATABASE_URL: postgresql://postgres:postgres@localhost:5432/postgres
+      TEST_RUNTIME_DATABASE_URL: postgresql://limiter_app:limiter_app@localhost:5432/postgres
+      REQUIRE_POSTGRES_INTEGRATION: "1"
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-python@v7
+        with:
+          python-version: "3.12"
+          cache: pip
+      - run: python -m pip install --upgrade pip
+      - run: python -m pip install -e ".[dev]"
+      - name: Provision restricted runtime role
+        env:
+          PGPASSWORD: postgres
+        run: >-
+          psql -h localhost -U postgres -d postgres -v ON_ERROR_STOP=1
+          -c "CREATE ROLE limiter_app LOGIN PASSWORD 'limiter_app'"
+      - name: Run PostgreSQL tests without skips
+        run: python -m pytest -m integration -vv -rs
